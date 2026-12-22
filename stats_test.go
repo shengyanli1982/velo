@@ -1,29 +1,27 @@
-// T9 · statsCounters/Stats 快照合约测试。计数接线已由 T10 落地，
-// 本文件白盒直接驱动 counters 验证：字段映射、零分配快照、并发读写、
+// Stats 快照合约测试：字段映射、零分配快照、并发读写、
 // notifier==nil 时 DroppedNotifications 恒 0。
 
 package cache
 
 import (
+	"math"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-// 字段映射（handoff 验收：计数语义单测——直接驱动 counters）+
-// notifier==nil → DroppedNotifications==0（T10 装配前的契约行为）。
-// C-5 重基线（ERC Wave 2）：hits/misses/evictions 下放 per-shard——白盒
-// 注入改走分片字段并跨分片分布（顺带钉住聚合求和），全局侧仅剩
-// loadOK/loadErr/costPanics。
+// 验证字段映射：hits/misses/evictions 按分片聚合求和，
+// 全局字段 loadOK/loadErr/costPanics 直接读取；
+// notifier==nil 时 DroppedNotifications 恒为 0。
 func TestStatsFieldMappingNilNotifier(t *testing.T) {
 	c := New[string, string](Options[string, string]{Shards: 2})
 	t.Cleanup(c.Close)
-	if c.notifier != nil {
-		t.Fatal("notifier must be nil before T10 wiring")
-	}
+	require.Nil(t, c.notifier, "notifier must be nil before T10 wiring")
 	c.shards[0].hits.Store(1)
 	c.shards[0].misses.Store(1)
 	c.shards[1].misses.Store(1)
@@ -43,18 +41,15 @@ func TestStatsFieldMappingNilNotifier(t *testing.T) {
 		LoadErrors:           5,
 		CostFuncPanics:       6,
 	}
-	if got != want {
-		t.Fatalf("Stats() = %+v, want %+v", got, want)
-	}
+	require.Equal(t, want, got, "Stats() snapshot mismatch")
 }
 
-// DroppedNotifications 取值路径：notifier 装配后（此处白盒赋值模拟 T10
-// 的 New 装配）Stats() 必须透传 notifier.Dropped()。
+// notifier 装配后，Stats() 必须透传 notifier.Dropped()。
 func TestStatsDroppedNotificationsFromNotifier(t *testing.T) {
 	c := New[string, string](Options[string, string]{Shards: 2})
 	t.Cleanup(c.Close)
 
-	// 阻塞回调占住 consumer → 灌满队列 → 溢出 7 条计入 dropped。
+	// 阻塞回调占住 consumer，灌满队列后溢出 7 条计入 dropped。
 	release := make(chan struct{})
 	started := make(chan struct{})
 	var once sync.Once
@@ -74,13 +69,11 @@ func TestStatsDroppedNotificationsFromNotifier(t *testing.T) {
 	for range notifyQueueCap + overflow {
 		n.notify("k", "v", RemovalCauseEvicted)
 	}
-	if got := c.Stats().DroppedNotifications; got != overflow {
-		t.Fatalf("DroppedNotifications = %d, want %d", got, overflow)
-	}
+	require.Equal(t, int64(overflow), c.Stats().DroppedNotifications, "queue overflow must count into DroppedNotifications")
 }
 
-// 零分配快照（handoff 验收：testing.AllocsPerRun == 0 allocs）。C-5 后
-// 聚合遍历 c.shards 求和仍零分配（切片 range 无分配）。
+// 零分配快照：testing.AllocsPerRun == 0，
+// 聚合遍历分片求和仍零分配。
 func TestStatsSnapshotZeroAllocs(t *testing.T) {
 	c := New[string, string](Options[string, string]{Shards: 2})
 	t.Cleanup(c.Close)
@@ -88,16 +81,11 @@ func TestStatsSnapshotZeroAllocs(t *testing.T) {
 
 	var sink Stats
 	assertNoAllocs(t, func() { sink = c.Stats() })
-	if sink.Hits != 42 {
-		t.Fatalf("sink.Hits = %d, want 42", sink.Hits)
-	}
+	require.Equal(t, int64(42), sink.Hits, "sink must carry the aggregated Hits")
 }
 
-// 并发读写（handoff 验收：race 零告警）：多写者原子递增 + 读者并发取
-// 快照（WaitGroup 同步起跑，真正并发）；终态计数逐项精确。C-5 重基线：
-// hits/misses/evictions 的写者改为并发写各自分片的本地计数器（分片 2 个
-// < 写者 4 个 → 同分片多核写者并存，覆盖跨核争用形态），聚合终态与旧
-// 全局口径逐项一致。
+// 并发读写（race 零告警）：多写者并发递增分片计数器 + 读者并发取快照，
+// WaitGroup 同步起跑保证真实并发，终态计数逐项精确。
 func TestStatsConcurrentReadWrite(t *testing.T) {
 	c := New[string, string](Options[string, string]{Shards: 2})
 	t.Cleanup(c.Close)
@@ -128,8 +116,9 @@ func TestStatsConcurrentReadWrite(t *testing.T) {
 			<-start
 			for range iterations {
 				s := c.Stats() // 与写者并发：race 检测器保证原子性
-				if s.Hits < 0 {
-					t.Error("negative Hits in snapshot")
+				// 子 goroutine 内禁用 require（FailNow 仅限测试 goroutine），
+				// 改用 assert + return。
+				if !assert.GreaterOrEqual(t, s.Hits, int64(0), "negative Hits in snapshot") {
 					return
 				}
 			}
@@ -147,26 +136,20 @@ func TestStatsConcurrentReadWrite(t *testing.T) {
 		LoadErrors:     5 * writers * iterations,
 		CostFuncPanics: 6 * writers * iterations,
 	}
-	if got != want {
-		t.Fatalf("Stats() = %+v, want %+v", got, want)
-	}
+	require.Equal(t, want, got, "aggregated Stats() mismatch")
 }
 
-// C-5 并发正确性（ERC Wave 2 验收项）：多 goroutine 经生产 Get 路径混合
-// 命中/未命中后，Stats() 聚合的 Hits+Misses 必须恰好等于总操作数——
-// per-shard 下放后计数不重不漏（每次 Get 恰命中一个分片的一个计数器）。
-// WaitGroup + start channel 同步起跑构造真实并发（项目并发测试纪律，
-// 禁止固定 sleep 断言）；终态读取在 wg.Wait() 的 happens-before 之后。
-// 键空间前半预填（命中）、后半不填（未命中），worker 从各自偏移取模
-// 遍历全键空间——命中/未命中交错且跨多分片并发计数（16 分片）。
+// 并发正确性：多 goroutine 经 Get 路径混合命中/未命中后，
+// Stats() 聚合的 Hits+Misses 必须恰好等于总操作数，计数不重不漏。
+// 键空间前半预填（命中）、后半不填（未命中），worker 取模遍历全键空间，
+// 跨多分片并发计数。
 func TestStatsHitsMissesSumConcurrentGet(t *testing.T) {
 	const keys = 512
 	const workers = 8
 	const opsPerWorker = 2000
 	c := New[string, string](Options[string, string]{Shards: 16})
 	t.Cleanup(c.Close)
-	// 预填前半键空间：DefaultTTL=0（无惰性过期）、MaxCost=0（不执法）、
-	// 容量远不满——Evictions 与本测试无关，Get 全程纯计数。
+	// 预填前半键空间：DefaultTTL=0、MaxCost=0，Get 全程纯计数。
 	for i := range keys / 2 {
 		c.Set(strconv.Itoa(i), "v")
 	}
@@ -187,12 +170,52 @@ func TestStatsHitsMissesSumConcurrentGet(t *testing.T) {
 	wg.Wait()
 
 	got := c.Stats()
-	if total := got.Hits + got.Misses; total != workers*opsPerWorker {
-		t.Fatalf("Hits(%d) + Misses(%d) = %d, want %d (no lost or double counting across shards)",
-			got.Hits, got.Misses, total, workers*opsPerWorker)
-	}
+	require.Equal(t, int64(workers*opsPerWorker), got.Hits+got.Misses,
+		"no lost or double counting across shards")
 	// 命中/未命中混合防退化：单侧为零会使总数断言失去意义。
-	if got.Hits == 0 || got.Misses == 0 {
-		t.Fatalf("expected a hit/miss mix, got hits=%d misses=%d", got.Hits, got.Misses)
+	require.NotZero(t, got.Hits, "expected a hit/miss mix")
+	require.NotZero(t, got.Misses, "expected a hit/miss mix")
+}
+
+// Stats() 的 ttlSum int64 累加溢出回归：saturatingExpireAt 允许
+// expireAt=MaxInt64，两个分片各含一条极大 TTL 条目时累加回绕为负，
+// AvgTTL 报告负值。修复为 float64 累加（不回绕，零分配不变）。
+func TestStatsAvgTTLSumDoesNotOverflowInt64(t *testing.T) {
+	c := New[string, string](Options[string, string]{Shards: 2})
+	defer c.Close()
+	require.True(t, c.janitor.shutdown(time.Second), "janitor shutdown must succeed before white-box clock injection")
+	const base = 1_700_000_000_000_000_000
+	fc := newFakeClock(base)
+	c.now = fc.Now
+
+	// 两分片各注入一条饱和 TTL 条目（ttl=MaxInt64），
+	// 两条剩余 TTL 之和超过 MaxInt64 触发 int64 回绕。
+	for shardIdx := range 2 {
+		var key string
+		for i := 0; ; i++ {
+			k := "ovf-" + strconv.Itoa(shardIdx) + "-" + strconv.Itoa(i)
+			if int(c.hashFn(k)&c.shardMask) == shardIdx {
+				key = k
+				break
+			}
+		}
+		c.SetWithTTL(key, "v", time.Duration(math.MaxInt64))
 	}
+
+	// 假时钟冻结驱动 sampleTTL 收敛：2% 权重 EMA，300 pass 后
+	// avgTTLEMA 逼近剩余 TTL。时钟不推进，时间硬钳不触发。
+	for range 300 {
+		c.sampleExpired()
+	}
+	for i, s := range c.shards {
+		require.Positive(t, s.avgTTLEMA.Load(), "shard %d avgTTLEMA must converge positive (fixture must saturate each shard)", i)
+	}
+
+	// 修复前：ttlSum int64 累加 1.5e19 回绕为负 → AvgTTL ≈ -1.7e18 ns。
+	// 修复后：float64 累加 → AvgTTL = 均值 ∈ (0, 单分片剩余 TTL 上界]。
+	st := c.Stats()
+	require.Positive(t, st.AvgTTL, "int64 accumulation must not wrap around on two saturated-TTL shards")
+	remainUpper := time.Duration(math.MaxInt64 - base)
+	require.LessOrEqual(t, st.AvgTTL, remainUpper,
+		"AvgTTL exceeds the per-entry remaining TTL upper bound %v (EMA convex-combination property)", remainUpper)
 }

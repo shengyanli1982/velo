@@ -28,7 +28,7 @@ The `cache` package lives at the repository root (single package, no sub-directo
 - **One hash, two uses** — exactly one xxhash64 per request: the low bits select the shard while the full hash locates the entry and is reused by the frequency sketch, eliminating a second full-key hash
 - **Sharded concurrency** — `sync.Mutex` lock-striped shards (count normalized to a power of two); no global lock on the data path
 - **GC-friendly data layout** — values inlined in `map[uint64]entry[K,V]` plus a zero-pointer slab (intrusive linked lists over uint32 array indices); the eviction lists are completely invisible to the GC
-- **Two-path TTL cleanup** — lazy expiration on access plus a background janitor doing Redis activeExpireCycle-style sampled cleanup (20 indices per shard per round, continue sampling while the expired share is >25%, capped at 5 rounds) — no full traversal
+- **Two-path TTL cleanup** — lazy expiration on access plus a background janitor doing Redis activeExpireCycle-style sampled cleanup (20×effort indices per shard per round, effort ∈ [1,4] adapted per pass by stale-density EMA feedback; continue sampling while the expired share is >25%, capped at 5 rounds plus a 25ms per-pass hard clamp) — no full traversal
 - **Stampede-resistant loading** — `GetOrLoad` coalesces concurrent loads of the same key via singleflight; the Loader executes exactly once
 - **Cost budget** — `MaxCost` + custom `CostFunc`, per-shard budget enforcement (`ceil(MaxCost/Shards)`) + atomic global `totalCost` tracking
 - **GOMEMLIMIT integration (optional)** — with `MemLimitAware=true`, heap memory approaching GOMEMLIMIT (≥0.9) triggers accelerated eviction per shard down to 0.8× the shard budget; off by default, no implicit behavior
@@ -145,7 +145,7 @@ More runnable examples are in [example_test.go](example_test.go) (`go test -run 
 ## Core Concepts
 
 ```
-Cache[K, V]      Generic cache facade: the single entry point for Get/Set/SetWithTTL/Delete/GetOrLoad/Close/Stats
+Cache[K, V]      Generic cache facade: the single entry point for Get/GetWithTTL/Peek/ContainsKey/Set/SetWithTTL/Expire/Delete/DeleteFunc/Range/Clear/GetOrLoad/Size/WeightedSize/Stats/Close
 Options[K, V]    Construction config: budget/TTL/shards/hooks/logger; New validates and freezes it (no runtime switches)
 shard            Lock-striped shard: sync.Mutex + map[uint64]entry[K,V] + zero-pointer slab
 evictLists       W-TinyLFU three-segment lists: window(1%) / probation(20%) / protected(80%)
@@ -153,7 +153,7 @@ sketch           Global frequency estimator: Count-Min Sketch, 4 rows × 4 bits 
 bpWrapper        Per-shard frequency buffer: batches 64 accesses before replaying them into the global sketch
 janitor          Background maintenance goroutine: sampled TTL cleanup + sketch aging + GOMEMLIMIT integration
 Loader           The load function behind GetOrLoad; concurrent loads of the same key are coalesced via singleflight
-Stats            Observation snapshot: Hits/Misses/Evictions/DroppedNotifications/LoadSuccesses/LoadErrors/CostFuncPanics
+Stats            Observation snapshot (13 fields): Hits/Misses/Evictions/Evicted/Expired/Deleted/Replaced/DroppedNotifications/LoadSuccesses/LoadErrors/CostFuncPanics, plus StaleRatio (mean of per-shard stale-density EMAs, in [0,1]; higher = denser expiration/staleness) and AvgTTL (mean of per-shard remaining-TTL EMAs; 0 when no entry carries a TTL)
 RemovalCause     Removal reason enum: Evicted / Expired / Deleted / Replaced
 ```
 
@@ -184,7 +184,9 @@ Invalid configurations make `New` panic: `MaxCost < 0`, `Shards < 0`.
 - **Hit passthrough**: the hit path bypasses singleflight entirely; Loader calls = 0
 - **Exactly once**: on a miss, concurrent loads for the same key are coalesced via singleflight; the owner and all waiters share the result (written back to the cache with DefaultTTL)
 - **Failure propagation**: each caller that receives an error triggers `OnLoadError` synchronously once (executed outside all locks); the original error propagates as-is — no wrapping, no swallowing
-- **Loader panics are not recovered**: wrapped by singleflight and re-panicked to all callers (host responsibility)
+- **Per-caller context (C10)**: every caller — the owner included — is bound only by its own ctx, waiting on a select over the shared-result channel and its own ctx.Done(). When your ctx fires first you get `(zero, ctx.Err())`, which is not counted in `LoadErrors` and does not trigger `OnLoadError` — cancelling is your own decision, not a load failure. An owner that bails early does not drag the call down: the Loader still runs to completion (driven by the owner's ctx) and its successful result is still written back to the cache; the remaining waiters share it as usual
+- **Loader panics crash the process**: under the DoChan coalescing form singleflight does not re-panic to callers — the panic is replayed unrecoverably in a detached goroutine, so the whole process crashes with exit code 2. No caller receives a result and none can `recover`, even one that already bailed out via its own ctx; `OnLoadError` is not fired. (The former Do-form contract — "wrapped and re-panicked to all callers, host responsibility" — is abolished)
+- **Loader calls `runtime.Goexit`** (e.g. a `t.Fatal` leaking into a Loader in tests): only the singleflight-internal goroutine running the Loader terminates — the key is cleaned up as usual and later calls reload; callers receive no result and keep waiting on their own ctx, returning `(zero, ctx.Err())` once it fires
 - **No Loader configured**: returns the sentinel error `ErrNoLoader`:
 
 ```go
@@ -289,7 +291,7 @@ Key optimizations:
 - **Dedicated key-type hash paths**: string/int/int64/uint64 take zero-allocation paths; only other key types fall back to fmt.Sprint reduction (cold path only)
 - **BP-Wrapper batch replay**: each shard buffers 64 accesses before flushing them into the global sketch, amortizing global CAS contention by ~64×
 - **Zero-pointer slab**: every eviction list is linked through uint32 array indices, so the GC never scans inside the slab
-- **TTL sampling, not sweeping**: lazy expiration plus Redis-style sampling (20 per shard per round, continue sampling while the expired share is >25%, capped at 5 rounds) keeps expiration reclamation free of full-traversal spikes
+- **TTL sampling, not sweeping**: lazy expiration plus Redis-style sampling (20×effort per shard per round, effort ∈ [1,4] driven by stale-density EMA feedback; continue sampling while the expired share is >25%, capped at 5 rounds plus a 25ms per-pass hard clamp) keeps expiration reclamation free of full-traversal spikes
 - **Zero-boxing notification queue**: the channel element is a concrete generic type (not an interface), so delivery performs zero heap allocations
 
 Run `go test -bench=. -benchmem ./...` to verify on your hardware.

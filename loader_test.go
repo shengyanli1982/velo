@@ -3,7 +3,6 @@ package cache
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"runtime/debug"
 	"runtime/metrics"
@@ -13,18 +12,21 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-// ---------- 共享测试原语（Task 7 局部；不触碰 testhelper_test.go） ----------
+// ---------- 共享测试原语 ----------
 
-// blockingLoader 是一个可编排的 Loader：首个调用方关闭 started，全部调用
+// blockingLoader 是可编排的 Loader：首个调用方关闭 started，全部调用
 // 阻塞至 release 关闭后以 (value, err) 返回。calls 记录实际执行次数。
 // Fn 与 Options.Loader 签名同构，可直接装配。
 type blockingLoader[K comparable, V any] struct {
 	calls   atomic.Int64
 	value   V
 	err     error
-	panicV  any // 非 nil 时 release 后以该值 panic（固化 re-panic 行为）
+	panicV  any // 非 nil 时 release 后以该值 panic（DoChan 形态下进程以退出码 2 崩溃）
 	started chan struct{}
 	release chan struct{}
 	once    sync.Once
@@ -55,15 +57,14 @@ func (l *blockingLoader[K, V]) Fn(_ context.Context, _ K) (V, error) {
 }
 
 // memStub 是 memlimit 读数 seam 的注入桩：limit/heap 为假读数，
-// limitCalls/heapCalls 记录调用次数（默认关闭时"零调用"断言的观测点）。
+// limitCalls/heapCalls 记录调用次数。
 type memStub struct {
 	limit, heap           int64
 	limitCalls, heapCalls atomic.Int64
 }
 
-// install 替换包级读数 seam 并注册恢复（t.Cleanup）。调用方必须先停掉
-// 目标 Cache 的 janitor：包级变量无同步保护，替换窗口内后台 tick 的
-// 并发读数会被 -race 判为竞态。
+// install 替换包级读数 seam 并注册 t.Cleanup 恢复。调用方须先停 janitor：
+// 包级变量无同步保护，替换窗口内后台 tick 并发读数会被 -race 判为竞态。
 func (m *memStub) install(t *testing.T) {
 	t.Helper()
 	oldLimit, oldHeap := memLimitFn, heapLiveFn
@@ -72,9 +73,8 @@ func (m *memStub) install(t *testing.T) {
 	t.Cleanup(func() { memLimitFn, heapLiveFn = oldLimit, oldHeap })
 }
 
-// newMemLimitTestCache 构造缓存并先停 janitor：memPressureEvict 由测试经
-// maintenance() 白盒手动驱动，排除后台 100ms tick 干扰（与 ttl_test.go 的
-// newFakeClockCache 同一纪律）。
+// newMemLimitTestCache 构造缓存并停 janitor：memPressureEvict 由测试经
+// maintenance() 手动驱动，排除后台 tick 干扰。
 func newMemLimitTestCache(t *testing.T, shards int, maxCost int64, aware bool) *Cache[string, string] {
 	t.Helper()
 	c := New[string, string](Options[string, string]{
@@ -83,9 +83,7 @@ func newMemLimitTestCache(t *testing.T, shards int, maxCost int64, aware bool) *
 		MemLimitAware: aware,
 	})
 	t.Cleanup(c.Close)
-	if !c.janitor.shutdown(time.Second) {
-		t.Fatal("janitor shutdown must succeed before stubbing memory readings")
-	}
+	require.True(t, c.janitor.shutdown(time.Second), "janitor shutdown must succeed before stubbing memory readings")
 	return c
 }
 
@@ -108,7 +106,7 @@ func shardCostSum[K comparable, V any](c *Cache[K, V]) int64 {
 // ---------- GetOrLoad / singleflight 行为 ----------
 
 // 同 key 100 并发：Loader 恰好执行 1 次（atomic 计数），全部调用方拿到
-// 同一值、无错误；且值已写回缓存（docs/07 §5、docs/06 §3.1）。
+// 同一值、无错误；且值已写回缓存。
 func TestLoaderSingleflightDedupsSameKey(t *testing.T) {
 	ldr := newBlockingLoader[string, string]("shared-value", nil)
 	c := New[string, string](Options[string, string]{
@@ -129,31 +127,24 @@ func TestLoaderSingleflightDedupsSameKey(t *testing.T) {
 		}()
 	}
 	<-ldr.started                      // owner 已进入 Loader
-	time.Sleep(200 * time.Millisecond) // 让其余 99 个调用方作为 waiter 合流（Do 内部不可观测，与仓库既有 waitFor 轮询同风格）
+	time.Sleep(200 * time.Millisecond) // 让其余调用方合流
 	ldr.Released()
 	wg.Wait()
 
-	if got := ldr.calls.Load(); got != 1 {
-		t.Fatalf("Loader calls = %d, want exactly 1 (singleflight dedup)", got)
-	}
+	require.Equal(t, int64(1), ldr.calls.Load(), "Loader calls must be exactly 1 (singleflight dedup)")
 	for i := range callers {
-		if errs[i] != nil {
-			t.Fatalf("caller %d got error %v, want nil", i, errs[i])
-		}
-		if results[i] != "shared-value" {
-			t.Fatalf("caller %d got %q, want %q", i, results[i], "shared-value")
-		}
+		require.NoError(t, errs[i], "caller %d must not get an error", i)
+		require.Equal(t, "shared-value", results[i], "caller %d must receive the shared value", i)
 	}
-	if v, ok := c.Get("hot-key"); !ok || v != "shared-value" {
-		t.Fatalf("after GetOrLoad: Get = (%q, %v), want (shared-value, true)", v, ok)
-	}
+	v, ok := c.Get("hot-key")
+	require.True(t, ok, "after GetOrLoad: the value must be written back to the cache")
+	require.Equal(t, "shared-value", v, "after GetOrLoad: cached value")
 }
 
-// 异 key 并发：各自独立执行 Loader（每 key 至少 1 次——首个到达者加载；
-// 恰 1 次仅对合流窗口内的并发成立，Get(miss)→Do 之间被调度让出、恰逢
-// owner 完成出表的调用方会再次加载，这是 singleflight 的固有语义而非
-// 缺陷），全部调用方拿到本 key 的正确值。K=int 同时覆盖 keyString 的
-// strconv 路径。
+// 异 key 并发：各自独立执行 Loader（每 key 至少 1 次；恰 1 次仅对合流窗口
+// 内的并发成立，Get(miss)→Do 之间被调度让出、恰逢 owner 完成出表的调用方
+// 会再次加载，这是 singleflight 的固有语义而非缺陷），全部调用方拿到本 key
+// 的正确值。K=int 同时覆盖 keyString 的 strconv 路径。
 func TestLoaderDistinctKeysLoadIndependently(t *testing.T) {
 	const distinct, perKey = 8, 4
 	var mu sync.Mutex
@@ -188,28 +179,20 @@ func TestLoaderDistinctKeysLoadIndependently(t *testing.T) {
 	defer mu.Unlock()
 	for k := range distinct {
 		n := perKeyCalls[k]
-		if n < 1 || n > perKey {
-			t.Fatalf("Loader calls for key %d = %d, want in [1, %d]", k, n, perKey)
-		}
+		require.True(t, n >= 1 && n <= perKey, "Loader calls for key %d = %d, want in [1, %d]", k, n, perKey)
 	}
-	if len(perKeyCalls) != distinct {
-		t.Fatalf("distinct keys loaded = %d, want %d (no cross-key dedup)", len(perKeyCalls), distinct)
-	}
+	require.Len(t, perKeyCalls, distinct, "distinct keys loaded (no cross-key dedup)")
 	for k := range distinct {
 		for j := range perKey {
 			slot := k*perKey + j
-			if errs[slot] != nil {
-				t.Fatalf("key %d caller %d got error %v, want nil", k, j, errs[slot])
-			}
-			if results[slot] != k*10 {
-				t.Fatalf("key %d caller %d got %d, want %d", k, j, results[slot], k*10)
-			}
+			require.NoError(t, errs[slot], "key %d caller %d must not get an error", k, j)
+			require.Equal(t, k*10, results[slot], "key %d caller %d result", k, j)
 		}
 	}
 }
 
-// 失败路径：Loader 的 error 原样传播（== 判定，无包装无吞没，
-// docs/09 §2.2），返回零值，且失败结果不写入缓存。
+// 失败路径：Loader 的 error 原样传播（无包装无吞没），返回零值，
+// 且失败结果不写入缓存。
 func TestLoaderErrorPropagatesVerbatim(t *testing.T) {
 	errBoom := errors.New("upstream exploded")
 	c := New[string, string](Options[string, string]{
@@ -221,19 +204,15 @@ func TestLoaderErrorPropagatesVerbatim(t *testing.T) {
 	t.Cleanup(c.Close)
 
 	v, err := c.GetOrLoad(context.Background(), "fail-key")
-	if !errors.Is(err, errBoom) || err != errBoom {
-		t.Fatalf("GetOrLoad error = %v, want original %v (verbatim, no wrapping)", err, errBoom)
-	}
-	if v != "" {
-		t.Fatalf("GetOrLoad value = %q, want zero value on error", v)
-	}
-	if got, ok := c.Get("fail-key"); ok {
-		t.Fatalf("failed load must not populate cache, got %q", got)
-	}
+	require.ErrorIs(t, err, errBoom, "GetOrLoad error must match the original via errors.Is")
+	require.Same(t, errBoom, err, "GetOrLoad error must be the original value verbatim (no wrapping)")
+	require.Equal(t, "", v, "GetOrLoad must return the zero value on error")
+	got, ok := c.Get("fail-key")
+	require.False(t, ok, "failed load must not populate cache, got %q", got)
 }
 
-// 失败路径：合流的 N 个调用方各自恰好触发 1 次 OnLoadError（docs/07 §5
-// 时序图 C1/C2 均触发），回调收到原始 key 与 err；Loader 仍只执行 1 次。
+// 失败路径：合流的 N 个调用方各自触发一次 OnLoadError，回调收到原始 key
+// 与 err；Loader 仍只执行 1 次。
 func TestLoaderOnLoadErrorFiresOncePerCaller(t *testing.T) {
 	errBoom := errors.New("upstream exploded")
 	ldr := newBlockingLoader[string, string]("", errBoom)
@@ -270,37 +249,25 @@ func TestLoaderOnLoadErrorFiresOncePerCaller(t *testing.T) {
 	ldr.Released()
 	wg.Wait()
 
-	if got := ldr.calls.Load(); got != 1 {
-		t.Fatalf("Loader calls = %d, want 1", got)
-	}
-	if got := hookCalls.Load(); got != callers {
-		t.Fatalf("OnLoadError calls = %d, want %d (once per caller)", got, callers)
-	}
+	require.Equal(t, int64(1), ldr.calls.Load(), "Loader must run exactly once")
+	require.Equal(t, int64(callers), hookCalls.Load(), "OnLoadError calls must fire once per caller")
 	mu.Lock()
 	defer mu.Unlock()
 	for i := range hookKeys {
-		if hookKeys[i] != "fail-key" {
-			t.Fatalf("OnLoadError key[%d] = %q, want fail-key", i, hookKeys[i])
-		}
-		if !errors.Is(hookErrs[i], errBoom) {
-			t.Fatalf("OnLoadError err[%d] = %v, want %v", i, hookErrs[i], errBoom)
-		}
+		require.Equal(t, "fail-key", hookKeys[i], "OnLoadError key[%d]", i)
+		require.ErrorIs(t, hookErrs[i], errBoom, "OnLoadError err[%d] must be the original", i)
 	}
 	for i := range callers {
-		if !errors.Is(errs[i], errBoom) {
-			t.Fatalf("caller %d error = %v, want %v", i, errs[i], errBoom)
-		}
+		require.ErrorIs(t, errs[i], errBoom, "caller %d error must be the original", i)
 	}
 }
 
-// OnLoadError 必须在全部锁外同步执行（docs/08 HK-002）：回调内对同一
-// Cache 做 Get/Set 均不得悬挂（若回调在分片锁内被调用，同分片 Get 死锁，
-// 2s 超时护栏捕获）。回调写入的条目事后可见，证明回调确实执行过。
+// OnLoadError 必须在全部锁外执行：回调内对同一 Cache 做 Get/Set 均不得
+// 死锁（2s 超时护栏捕获）。回调写入的条目事后可见，证明回调确实执行过。
 func TestLoaderOnLoadErrorRunsOutsideLocks(t *testing.T) {
 	errLoad := errors.New("load failed")
 	done := make(chan struct{})
-	// 回调闭包引用 c 自身，须先声明后赋值（Options 字面量内不可引用
-	// 尚未存在的变量）。
+	// 回调闭包引用 c 自身，须先声明后赋值。
 	var c *Cache[string, string]
 	c = New[string, string](Options[string, string]{
 		Shards: 2,
@@ -309,9 +276,9 @@ func TestLoaderOnLoadErrorRunsOutsideLocks(t *testing.T) {
 		},
 		OnLoadError: func(key string, _ error) {
 			defer close(done)
-			if _, ok := c.Get(key); ok {
-				t.Errorf("Get(%q) inside OnLoadError = hit, want miss", key)
-			}
+			// 回调在 spawned goroutine 内执行，按纪律只用 assert。
+			_, ok := c.Get(key)
+			assert.False(t, ok, "Get(%q) inside OnLoadError = hit, want miss", key)
 			c.Set("callback-wrote", "ok") // 锁内执行时此处即死锁
 		},
 	})
@@ -325,19 +292,17 @@ func TestLoaderOnLoadErrorRunsOutsideLocks(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("OnLoadError appears to run while holding locks (deadlock on c.Get/c.Set)")
+		require.Fail(t, "OnLoadError appears to run while holding locks (deadlock on c.Get/c.Set)")
 	}
-	if err := <-errCh; !errors.Is(err, errLoad) {
-		t.Fatalf("GetOrLoad error = %v, want %v", err, errLoad)
-	}
-	if v, ok := c.Get("callback-wrote"); !ok || v != "ok" {
-		t.Fatalf("callback-written entry = (%q, %v), want (ok, true)", v, ok)
-	}
+	err := <-errCh
+	require.ErrorIs(t, err, errLoad, "GetOrLoad must return the original load error")
+	v, ok := c.Get("callback-wrote")
+	require.True(t, ok, "callback-written entry must be visible")
+	require.Equal(t, "ok", v, "callback-written entry value")
 }
 
-// OnLoadError panic 被 recover，不击穿主流程（docs/08 §4）：GetOrLoad
-// 正常返回原始 err，panic 事件以 Error 级别经 logr 记录一次（含约定
-// 消息，docs/08 §5）。
+// OnLoadError panic 被 recover，不击穿主流程：GetOrLoad 正常返回原始 err，
+// panic 事件以 Error 级别经 logr 记录一次。
 func TestLoaderOnLoadErrorPanicRecovered(t *testing.T) {
 	var lines []string
 	logger := newCapturingLogger(&lines)
@@ -353,79 +318,36 @@ func TestLoaderOnLoadErrorPanicRecovered(t *testing.T) {
 	t.Cleanup(c.Close)
 
 	v, err := c.GetOrLoad(context.Background(), 7)
-	if !errors.Is(err, errLoad) {
-		t.Fatalf("GetOrLoad error = %v, want %v (callback panic must not mask it)", err, errLoad)
-	}
-	if v != 0 {
-		t.Fatalf("GetOrLoad value = %d, want 0", v)
-	}
+	require.ErrorIs(t, err, errLoad, "callback panic must not mask the original load error")
+	require.Equal(t, 0, v, "GetOrLoad value must be the zero value")
 	found := false
 	for _, line := range lines {
 		if strings.Contains(line, "velo/cache: OnLoadError callback panic") {
 			found = true
 		}
 	}
-	if !found {
-		t.Fatalf("logr must record %q once, got lines %v", "velo/cache: OnLoadError callback panic", lines)
-	}
+	require.True(t, found, "logr must record %q once, got lines %v", "velo/cache: OnLoadError callback panic", lines)
 }
 
-// Loader panic 不被库内 recover：singleflight 将 panic 包装后 re-panic 给
-// 全部调用方（owner 与 waiter，docs/07 §5）；且 panic 不属于"返回 error"，
-// 不触发 OnLoadError。测试固化此行为。
-func TestLoaderPanicRePanicsToAllCallers(t *testing.T) {
-	ldr := newBlockingLoader[string, string]("", nil)
-	ldr.panicV = "loader exploded"
-	var hookCalls atomic.Int64
-	const callers = 4
-	c := New[string, string](Options[string, string]{
-		Shards:      2,
-		Loader:      ldr.Fn,
-		OnLoadError: func(_ string, _ error) { hookCalls.Add(1) },
-	})
-	t.Cleanup(func() { ldr.Released(); c.Close() })
-
-	var wg sync.WaitGroup
-	recovered := make([]any, callers)
-	for i := range callers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() { recovered[i] = recover() }()
-			_, _ = c.GetOrLoad(context.Background(), "panic-key")
-		}()
-	}
-	<-ldr.started
-	time.Sleep(200 * time.Millisecond)
-	ldr.Released()
-	wg.Wait()
-
-	for i := range callers {
-		if recovered[i] == nil {
-			t.Fatalf("caller %d did not observe re-panic, want Loader panic propagated", i)
-		}
-		if !strings.Contains(fmt.Sprint(recovered[i]), "loader exploded") {
-			t.Fatalf("caller %d recovered %v, want it to mention the original panic value", i, recovered[i])
-		}
-	}
-	if got := hookCalls.Load(); got != 0 {
-		t.Fatalf("OnLoadError calls = %d, want 0 (panic is not a returned error)", got)
-	}
+// Loader panic 不被库内 recover。DoChan 形态下 fn 在 singleflight 内部
+// goroutine 执行，panic 不可恢复地重放，整个进程以退出码 2 崩溃——全部
+// 调用方（leader 与 waiter）均无法 recover、也收不到结果；OnLoadError
+// 不触发（panic 不是返回 error，且崩溃先于一切返回路径）。
+func TestLoaderPanicCrashesProcessForAllCallers(t *testing.T) {
+	assertLoaderPanicCrashesProcess(t, 4)
 }
 
-// Loader 为 nil：GetOrLoad 返回哨兵错误 ErrNoLoader（I-3 裁决：可恢复
-// 情况返回 error 而非 panic）。
+// Loader 为 nil：GetOrLoad 返回哨兵错误 ErrNoLoader（可恢复情况返回 error
+// 而非 panic）。
 func TestLoaderNilLoaderReturnsErrNoLoader(t *testing.T) {
 	c := New[string, string](Options[string, string]{Shards: 2})
 	t.Cleanup(c.Close)
 
 	_, err := c.GetOrLoad(context.Background(), "k")
-	if !errors.Is(err, ErrNoLoader) {
-		t.Fatalf("GetOrLoad error = %v, want ErrNoLoader", err)
-	}
+	require.ErrorIs(t, err, ErrNoLoader, "GetOrLoad must return ErrNoLoader when Loader is nil")
 }
 
-// 命中路径不经 singleflight、不调用 Loader（docs/06 §3.1：命中直接返回）。
+// 命中路径不经 singleflight、不调用 Loader（命中直接返回）。
 func TestLoaderHitPathSkipsSingleflight(t *testing.T) {
 	var calls atomic.Int64
 	c := New[string, string](Options[string, string]{
@@ -439,19 +361,15 @@ func TestLoaderHitPathSkipsSingleflight(t *testing.T) {
 	c.Set("cached", "preset")
 
 	v, err := c.GetOrLoad(context.Background(), "cached")
-	if err != nil {
-		t.Fatalf("GetOrLoad error = %v, want nil", err)
-	}
-	if v != "preset" {
-		t.Fatalf("GetOrLoad = %q, want preset (hit must not consult Loader)", v)
-	}
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("Loader calls = %d, want 0 on hit path", got)
-	}
+	require.NoError(t, err, "GetOrLoad must not fail on the hit path")
+	require.Equal(t, "preset", v, "hit must not consult Loader")
+	require.Equal(t, int64(0), calls.Load(), "Loader calls must be 0 on the hit path")
 }
 
-// ctx 取消传播：调用方传入已取消的 ctx，Loader 内经 ctx.Err() 感知并
-// 返回，GetOrLoad 原样传播 context.Canceled。
+// ctx 取消传播：调用方传入已取消的 ctx 时，GetOrLoad 返回 (零值,
+// context.Canceled)、缓存不写入。DoChan 形态下调用方 ctx 直接参与 select：
+// ctx.Done() 臂与结果通道臂可能同时就绪，但两臂 error 恒等（皆
+// context.Canceled）、值皆零值、缓存皆不写入——断言只钉住这组确定性不变量。
 func TestLoaderContextCancellationPropagates(t *testing.T) {
 	c := New[string, string](Options[string, string]{
 		Shards: 2,
@@ -467,18 +385,16 @@ func TestLoaderContextCancellationPropagates(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	v, err := c.GetOrLoad(ctx, "k")
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("GetOrLoad error = %v, want context.Canceled", err)
-	}
-	if v != "" {
-		t.Fatalf("GetOrLoad value = %q, want zero value", v)
-	}
+	require.ErrorIs(t, err, context.Canceled, "GetOrLoad must return context.Canceled")
+	require.Equal(t, "", v, "GetOrLoad must return the zero value on cancellation")
+	got, ok := c.Get("k")
+	require.False(t, ok, "cancelled load must not populate cache, got %q", got)
 }
 
 // ---------- GOMEMLIMIT 联动（memlimit） ----------
 
-// 默认 MemLimitAware=false：maintenance() 对读数 seam 零调用（钩子行
-// 短路），条目分毫不动——默认不含任何隐式行为（决策 3）。
+// 默认 MemLimitAware=false：maintenance() 对读数 seam 零调用（钩子行短路），
+// 条目不淘汰——默认不含任何隐式行为。
 func TestMemLimitDefaultOffZeroProbeCalls(t *testing.T) {
 	stub := &memStub{limit: 100, heap: 99} // 即便读数远超触发水位也不得被读取
 	c := newMemLimitTestCache(t, 2, 0, false)
@@ -487,90 +403,62 @@ func TestMemLimitDefaultOffZeroProbeCalls(t *testing.T) {
 
 	c.maintenance()
 
-	if got := stub.limitCalls.Load(); got != 0 {
-		t.Fatalf("memLimitFn calls = %d, want 0 when MemLimitAware=false", got)
-	}
-	if got := stub.heapCalls.Load(); got != 0 {
-		t.Fatalf("heapLiveFn calls = %d, want 0 when MemLimitAware=false", got)
-	}
-	if got := shardCostSum(c); got != 20 {
-		t.Fatalf("costSum = %d, want 20 (no implicit eviction)", got)
-	}
+	require.Equal(t, int64(0), stub.limitCalls.Load(), "memLimitFn calls must be 0 when MemLimitAware=false")
+	require.Equal(t, int64(0), stub.heapCalls.Load(), "heapLiveFn calls must be 0 when MemLimitAware=false")
+	require.Equal(t, int64(20), shardCostSum(c), "no implicit eviction")
 }
 
 // 触发（heap/limit ≥ 0.9）：单分片 MaxCost=100 灌满 100 条，maintenance
-// 经钩子行驱动 memPressureEvict，回收至恰 0.8×分片预算 = 80；全局
-// totalCost 与分片 costSum 保持一致。
+// 驱动 memPressureEvict，回收至 0.8×分片预算 = 80；totalCost 与分片
+// costSum 保持一致。
 func TestMemLimitPressureEvictsToTarget(t *testing.T) {
 	stub := &memStub{limit: 100, heap: 95} // 0.95 ≥ 0.9 触发
 	c := newMemLimitTestCache(t, 1, 100, true)
 	stub.install(t)
 	fillKeys(c, 100)
-	if got := shardCostSum(c); got != 100 {
-		t.Fatalf("costSum before maintenance = %d, want 100", got)
-	}
+	require.Equal(t, int64(100), shardCostSum(c), "costSum before maintenance")
 
 	c.maintenance()
 
 	s := c.shards[0]
-	if s.costSum != 80 {
-		t.Fatalf("costSum after maintenance = %d, want 80 (0.8 x shard budget 100)", s.costSum)
-	}
-	if len(s.items) != 80 {
-		t.Fatalf("items = %d, want 80", len(s.items))
-	}
-	if got := c.totalCost.Load(); got != 80 {
-		t.Fatalf("totalCost = %d, want 80 (must stay in sync with shard costSum)", got)
-	}
+	require.Equal(t, int64(80), s.costSum, "costSum after maintenance must be 0.8 x shard budget 100")
+	require.Len(t, s.items, 80, "items after maintenance")
+	require.Equal(t, int64(80), c.totalCost.Load(), "totalCost must stay in sync with shard costSum")
 }
 
-// 多分片：预算按 ceil(maxCost/shards) 分片执法（I-4 口径的局部计算），
-// 每分片各自回收至 ≤ 0.8×分片预算；回收后 ΣcostSum ≤ 4×80=320 < 400
-// （必然发生回收——teeth），totalCost 守恒。
+// 多分片：预算按 ceil(maxCost/shards) 分配，每分片各自回收至 ≤ 0.8×分片
+// 预算；回收后 ΣcostSum < maxCost（回收有 teeth），totalCost 守恒。
 //
-// T8 说明：MaxCost=400 现同时意味着每分片预算 budget=100（ceil(400/4)），
-// set 路径的 enforceBudget 会在填充阶段即时淘汰超预算分片，使 400 键的哈希
-// 分布不均时 ΣcostSum < 400，污染本测试的前置条件。本测试聚焦观察
-// memPressureEvict（GOMEMLIMIT 压力回收），与预算执法正交，故填充前显式置
-// s.budget=0 隔离预算执法（沿用 cache_test.go TestCacheWindowOverflowEvictsViaMaintain
-// 的既有手法）。隔离不影响被测逻辑：memPressureEvict 的回收目标在 memlimit.go
-// 内按 ceil(maxCost/shards) 局部计算，不读 shard.budget 字段。预算执法本身由
-// shard_test.go 的 TestBudget* 专项覆盖。
+// MaxCost=400 时每分片 budget=100，set 路径 enforceBudget 会在填充阶段即时
+// 淘汰，哈希分布不均时 ΣcostSum < 400，污染本测试前置条件。本测试聚焦
+// memPressureEvict（与预算执法正交），故填充前显式置 s.budget=0 隔离预算
+// 执法。隔离不影响被测逻辑：memPressureEvict 回收目标按
+// ceil(maxCost/shards) 局部计算，不读 shard.budget。预算执法由 shard_test.go
+// TestBudget* 专项覆盖。
 func TestMemLimitMultiShardEvictsPerShardBudget(t *testing.T) {
 	stub := &memStub{limit: 1000, heap: 950} // 0.95 触发
 	c := newMemLimitTestCache(t, 4, 400, true)
 	stub.install(t)
 	for _, s := range c.shards {
-		s.budget = 0 // 隔离预算执法，仅观察 memPressureEvict（见上方 T8 说明）
-		// I-2 补裁决（2026-11-30）后每分片淘汰容量 = deriveCapacity(budget=100)
-		// → 结构上限 101 槽（win 1 + main 100）；k0..k399 的确定性哈希分布为
-		// [90 99 98 113]，分片 3 的 113 键会触发 maintain 准入淘汰（Σ=388<400）
-		// 污染本测试前置条件。沿用上方同一隔离手法：显式放宽段容量至旧全量
-		// 口径（deriveCapacity(400) → 4/80/320），隔离 maintain 准入——本测试
-		// 焦点仅是 memPressureEvict 的每分片回收目标，准入语义由 cache_test.go
-		// TestNewShardCapacityAdmissionOneVOne / TestNewSmallMaxCostCapacitySemantics 专项钉住。
+		s.budget = 0 // 隔离预算执法，仅观察 memPressureEvict
+		// deriveCapacity 预算上限会触发 maintain 准入淘汰，污染本测试前置条件。
+		// 沿用同一隔离手法：显式放宽段容量至旧全量口径，隔离 maintain 准入。
+		// 本测试焦点仅是 memPressureEvict 的每分片回收目标，准入语义由
+		// cache_test.go 专项覆盖。
 		s.lists.winCap, s.lists.probCap, s.lists.protCap = 4, 80, 320
 	}
 	fillKeys(c, 400)
-	if got := shardCostSum(c); got != 400 {
-		t.Fatalf("costSum before maintenance = %d, want 400 (fill must not evict)", got)
-	}
+	require.Equal(t, int64(400), shardCostSum(c), "fill must not evict")
 
 	c.maintenance()
 
 	var sum int64
 	for i, s := range c.shards {
-		if s.costSum > 80 {
-			t.Fatalf("shard %d costSum = %d, want <= 80 (0.8 x per-shard budget 100)", i, s.costSum)
-		}
+		require.LessOrEqual(t, s.costSum, int64(80), "shard %d costSum must respect 0.8 x per-shard budget 100", i)
 		sum += s.costSum
 	}
-	if sum > 320 {
-		t.Fatalf("total costSum = %d, want <= 320 (eviction must have teeth)", sum)
-	}
-	if got := c.totalCost.Load(); got != sum {
-		t.Fatalf("totalCost = %d, want %d (conservation with shard sums)", got, sum)
-	}
+	require.LessOrEqual(t, sum, int64(320), "total costSum: eviction must have teeth")
+	require.Equal(t, sum, c.totalCost.Load(), "conservation with shard sums")
 }
 
 // 水位之下（heap/limit < 0.9）：不触发回收，条目原封不动。
@@ -582,16 +470,12 @@ func TestMemLimitBelowThresholdKeepsEntries(t *testing.T) {
 
 	c.maintenance()
 
-	if got := c.shards[0].costSum; got != 100 {
-		t.Fatalf("costSum = %d, want 100 (below threshold must not evict)", got)
-	}
-	if got := stub.limitCalls.Load(); got != 1 {
-		t.Fatalf("memLimitFn calls = %d, want 1 (probe happens, threshold gates eviction)", got)
-	}
+	require.Equal(t, int64(100), c.shards[0].costSum, "below threshold must not evict")
+	require.Equal(t, int64(1), stub.limitCalls.Load(), "probe happens, threshold gates eviction")
 }
 
 // MaxCost=0（不限预算）：即便 opt-in 且水位触发，memPressureEvict 也
-// 直接 no-op——无预算即无"0.8×分片预算"回收目标可言。
+// 直接 no-op——无预算即无回收目标可言。
 func TestMemLimitMaxCostZeroNoOp(t *testing.T) {
 	stub := &memStub{limit: 100, heap: 99}
 	c := newMemLimitTestCache(t, 2, 0, true)
@@ -600,23 +484,17 @@ func TestMemLimitMaxCostZeroNoOp(t *testing.T) {
 
 	c.maintenance()
 
-	if got := shardCostSum(c); got != 50 {
-		t.Fatalf("costSum = %d, want 50 (maxCost=0 must no-op)", got)
-	}
-	if got := c.totalCost.Load(); got != 50 {
-		t.Fatalf("totalCost = %d, want 50", got)
-	}
+	require.Equal(t, int64(50), shardCostSum(c), "maxCost=0 must no-op")
+	require.Equal(t, int64(50), c.totalCost.Load(), "totalCost")
 }
 
-// P1-2 回归（L5 审查算术复算实锤）：MaxCost=MaxInt64（"以 MaxInt64 表达
-// 不设限"是现实用户写法）时 budget/target 计算不得整数溢出。旧公式
-// (maxCost+shards-1)/shards 在 maxCost 接近 MaxInt64 时加法溢出为负、
-// budget*4/5 乘法溢出——shards=1/2/16 三形态 target 均 ≤ 0，使
-// costSum>target 恒真：GOMEMLIMIT 压力下静默清空全缓存并以 Evicted 通知
-// 刷屏。修复复用 New 的先减后除公式 (maxCost-1)/shards+1，0.8 目标改为
-// budget-budget/5（先除后减）：budget/target 恒为正，小 costSum 分毫不动。
+// MaxCost=MaxInt64（"以 MaxInt64 表达不设限"是现实用户写法）时 budget/target
+// 计算不得整数溢出。旧公式在 maxCost 接近 MaxInt64 时加法/乘法溢出为负，
+// target ≤ 0 使 GOMEMLIMIT 压力下静默清空全缓存。修复复用先减后除公式，
+// 0.8 目标改为 budget-budget/5（先除后减）：budget/target 恒为正，
+// 小 costSum 分毫不动。
 func TestMemLimitMaxInt64CostKeepsEntries(t *testing.T) {
-	for _, shards := range []int{1, 2, 16} { // 审查报告实证的三种溢出形态
+	for _, shards := range []int{1, 2, 16} { // 三种溢出形态
 		t.Run(strconv.Itoa(shards)+"-shards", func(t *testing.T) {
 			stub := &memStub{limit: 100, heap: 95} // 0.95 ≥ 0.9：压力回收必须触发
 			c := newMemLimitTestCache(t, shards, math.MaxInt64, true)
@@ -625,39 +503,24 @@ func TestMemLimitMaxInt64CostKeepsEntries(t *testing.T) {
 
 			c.maintenance()
 
-			if got := stub.limitCalls.Load(); got != 1 {
-				t.Fatalf("memLimitFn calls = %d, want 1 (pressure path must be reached)", got)
-			}
-			if got := shardCostSum(c); got != 20 {
-				t.Fatalf("costSum = %d, want 20 (MaxInt64 maxCost must yield a positive budget/target, no silent wipe)", got)
-			}
-			if got := c.Stats().Evictions; got != 0 {
-				t.Fatalf("Evictions = %d, want 0", got)
-			}
-			if got := c.totalCost.Load(); got != 20 {
-				t.Fatalf("totalCost = %d, want 20", got)
-			}
+			require.Equal(t, int64(1), stub.limitCalls.Load(), "pressure path must be reached")
+			require.Equal(t, int64(20), shardCostSum(c), "MaxInt64 maxCost must yield a positive budget/target, no silent wipe")
+			require.Zero(t, c.Stats().Evictions, "Evictions must be 0")
+			require.Equal(t, int64(20), c.totalCost.Load(), "totalCost")
 		})
 	}
 }
 
-// readGOMemLimit 必须真实读到 runtime 的 GOMEMLIMIT（钉住指标名有效性：
-// 旧名 /sched/gomemlimit/bytes 在 Go 1.21+ 已移除，读错名字会落入
-// MaxInt64 分支导致断言失败）。未设置时返回 math.MaxInt64。
+// readGOMemLimit 必须真实读到 runtime 的 GOMEMLIMIT（指标名须有效，
+// 读错名字会落入 MaxInt64 分支导致断言失败）。未设置时返回 math.MaxInt64。
 func TestMemLimitReadGOMemLimitUsesRuntimeMetric(t *testing.T) {
 	old := debug.SetMemoryLimit(123_456_789)
 	defer debug.SetMemoryLimit(old)
 
-	if got := readGOMemLimit(); got != 123_456_789 {
-		t.Fatalf("readGOMemLimit() = %d, want 123456789 (metric name must resolve on this Go version)", got)
-	}
+	require.Equal(t, int64(123_456_789), readGOMemLimit(), "metric name must resolve on this Go version")
 	debug.SetMemoryLimit(math.MaxInt64) // 语义上的"未设置"
-	if got := readGOMemLimit(); got != math.MaxInt64 {
-		t.Fatalf("readGOMemLimit() with unset limit = %d, want math.MaxInt64", got)
-	}
-	if got := readHeapLive(); got < 0 {
-		t.Fatalf("readHeapLive() = %d, want >= 0", got)
-	}
+	require.Equal(t, int64(math.MaxInt64), readGOMemLimit(), "unset limit must read as math.MaxInt64")
+	require.GreaterOrEqual(t, readHeapLive(), int64(0), "readHeapLive must be non-negative")
 }
 
 // 两个 runtime/metrics 指标名在当前 Go 版本必须可解析（KindUint64）：
@@ -666,57 +529,43 @@ func TestMemLimitMetricNamesResolve(t *testing.T) {
 	for _, name := range []string{metricGOMemLimit, metricHeapLive} {
 		samples := [1]metrics.Sample{{Name: name}}
 		metrics.Read(samples[:])
-		if kind := samples[0].Value.Kind(); kind != metrics.KindUint64 {
-			t.Fatalf("metric %s kind = %v, want KindUint64 (name must exist on this Go version)", name, kind)
-		}
+		require.Equal(t, metrics.KindUint64, samples[0].Value.Kind(), "metric %s must exist on this Go version (want KindUint64)", name)
 	}
 }
 
-// P2-1 轮数封顶（ERC Wave 2）：memPressureEvict 单分片单次 pass 最多移除
-// memLimitEvictCap 条——分片锁持有时长有界。修复前循环仅以 costSum ≤
-// target 为终止条件（victim 耗尽/反查失败除外），cost=1 条目下轮数 =
-// cost 缺口（可达 0.2×分片预算），大 MaxCost 场景单 tick 锁持有无上界
-// （opt-in MemLimitAware 的 P99 塌方根因）。封顶后本 tick 未消化的缺口
-// 由后续 tick 渐进收敛（maintenance 每 tick 驱动 memPressureEvict，
-// GOMEMLIMIT 压力持续存在时水位差跨 tick 消化至 target）。
+// 轮数封顶：memPressureEvict 单分片单次 pass 最多移除 memLimitEvictCap 条——
+// 分片锁持有时长有界。旧实现轮数无上界，大 MaxCost 场景单 tick 锁持有
+// 无上界（opt-in MemLimitAware 的 P99 塌方根因）。封顶后本 tick 未消化的
+// 缺口由后续 tick 渐进收敛。
 func TestMemLimitEvictCapBoundedPerPass(t *testing.T) {
 	const maxCost = 4000                   // 单分片：budget=4000，target=3200，缺口 800 条 > cap → 封顶必触发
 	stub := &memStub{limit: 100, heap: 95} // 0.95 ≥ 0.9 恒触发（跨 tick 压力持续）
 	c := newMemLimitTestCache(t, 1, maxCost, true)
 	stub.install(t)
 	s := c.shards[0]
-	// 隔离预算执法与 maintain 准入（沿用 TestMemLimitMultiShardEvictsPerShardBudget
-	// 的既有手法）：填充期零淘汰，缺口完全留给 memPressureEvict 的封顶轮消化。
+	// 隔离预算执法与 maintain 准入：填充期零淘汰，缺口完全留给
+	// memPressureEvict 的封顶轮消化。
 	s.budget = 0
 	s.lists.winCap, s.lists.probCap, s.lists.protCap = 40, 800, 3200 // 总槽 4040 > 4000 → 填充零淘汰
 	fillKeys(c, maxCost)                                             // costSum = 4000（cost=1）
-	// 镜像生产公式（先减后除/先除后减，P1-2 溢出纪律）：
+	// 镜像生产公式（先减后除/先除后减，溢出纪律）：
 	var target int64 = maxCost - maxCost/memPressureTargetDen
 
 	c.maintenance() // 第一 tick
 
-	if got := c.Stats().Evictions; got > memLimitEvictCap {
-		t.Fatalf("evictions in first pass = %d, want <= %d (per-shard removal cap per tick)", got, memLimitEvictCap)
-	}
-	if s.costSum <= target {
-		t.Fatalf("costSum after first pass = %d, want > %d (cap must leave a residual gap for later ticks)", s.costSum, target)
-	}
+	require.LessOrEqual(t, c.Stats().Evictions, int64(memLimitEvictCap), "evictions in the first pass must respect the per-shard removal cap per tick")
+	require.Greater(t, s.costSum, target, "costSum after the first pass: cap must leave a residual gap for later ticks")
 
-	// 跨 tick 渐进收敛：压力持续（stub 恒触发）下逐 tick 消化剩余缺口。
-	// 缺口 800、每 tick 128 条 → 7 次收敛；上界 100 轮防死循环。
+	// 跨 tick 渐进收敛：压力持续下逐 tick 消化剩余缺口。
 	for range 100 {
 		if s.costSum <= target {
 			break
 		}
 		c.maintenance()
 	}
-	if s.costSum != target {
-		t.Fatalf("costSum after repeated ticks = %d, want exactly %d (progressive convergence to target)", s.costSum, target)
-	}
-	// 达标后（costSum == target 不满足 > target）再 tick 零移除。
+	require.Equal(t, target, s.costSum, "costSum after repeated ticks must converge exactly to target")
+	// 达标后再 tick 零移除。
 	before := c.Stats().Evictions
 	c.maintenance()
-	if got := c.Stats().Evictions; got != before {
-		t.Fatalf("evictions after convergence = %d, want %d (no removal once at target)", got, before)
-	}
+	require.Equal(t, before, c.Stats().Evictions, "no removal once at target")
 }
