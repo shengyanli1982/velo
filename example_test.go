@@ -1,6 +1,4 @@
-// 可运行示例（godoc）：package cache_test 采用外部测试包形态，import 写法
-// 与真实调用方完全一致。示例输出（// Output: 注释）为英文——console 输出
-// 统一英文的项目约定。
+// godoc 可运行示例。外部测试包，import 写法与真实调用方一致。
 
 package cache_test
 

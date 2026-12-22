@@ -1,6 +1,4 @@
-// 共享测试原语（docs/10 §1 可测试性）。使用方：Task 5 通过 c.now = fc.Now
-// 接入 fakeClock；Task 6 的 H1 门禁以 Zipf 0.8/0.9/1.0/1.2 采样 zipfStream；
-// 零分配 NFR 断言统一经由 assertNoAllocs。
+// 共享测试原语：fakeClock（确定性时钟）、zipfStream（Zipf 键流）、assertNoAllocs（零分配断言）。
 
 package cache
 
@@ -12,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // fakeClock 是确定性、竞态安全的假 UnixNano 时钟源；其 Now 方法匹配
@@ -36,10 +36,9 @@ func (f *fakeClock) Advance(d time.Duration) { f.nanos.Add(int64(d)) }
 // Set 以原子方式将时钟覆写为 UnixNano 值 v。
 func (f *fakeClock) Set(v int64) { f.nanos.Store(v) }
 
-// zipfStream 在 [1, population] 上生成可复现的 Zipf 键流，P(k) 正比于
-// k^-s。math/rand.NewZipf 拒绝 s <= 1，而 H1 门禁需要 s = 0.8/0.9/1.0/1.2，
-// 因此采样经由预计算的逆 CDF（每键 8 字节）。非并发安全：每个 goroutine
-// 须使用独立实例。
+// zipfStream 在 [1, population] 上生成可复现的 Zipf 键流，P(k) ∝ k^-s。
+// math/rand.NewZipf 拒绝 s <= 1，因此采样经由预计算的逆 CDF。
+// 非并发安全：每个 goroutine 须使用独立实例。
 type zipfStream struct {
 	rnd *rand.Rand
 	cdf []float64 // cdf[k-1] = P(key <= k)；cdf[len-1] 严格等于 1.0
@@ -66,28 +65,22 @@ func (z *zipfStream) Next() uint64 {
 	return uint64(sort.SearchFloat64s(z.cdf, z.rnd.Float64())) + 1
 }
 
-// assertNoAllocs 在 f 平均存在内存分配时使测试失败，借助
-// testing.AllocsPerRun（100 轮）强制执行零分配 NFR（docs/10 §5）。
+// assertNoAllocs 断言 f 零分配（100 轮均值），用于热路径 NFR 验证。
 func assertNoAllocs(t *testing.T, f func()) {
 	t.Helper()
-	if avg := testing.AllocsPerRun(100, f); avg != 0 {
-		t.Fatalf("assertNoAllocs: got %v allocs/op, want 0", avg)
-	}
+	avg := testing.AllocsPerRun(100, f)
+	require.Zero(t, avg, "assertNoAllocs: got %v allocs/op, want 0", avg)
 }
 
 func TestFakeClock(t *testing.T) {
 	fc := newFakeClock(1_000)
-	if got := fc.Now(); got != 1_000 {
-		t.Fatalf("Now() = %d, want 1000", got)
-	}
+	require.Equal(t, int64(1_000), fc.Now(), "Now() must return the seed value")
+
 	fc.Advance(2 * time.Second)
-	if got, want := fc.Now(), int64(1_000+2*time.Second); got != want {
-		t.Fatalf("after Advance(2s): Now() = %d, want %d", got, want)
-	}
+	require.Equal(t, int64(1_000+2*time.Second), fc.Now(), "after Advance(2s)")
+
 	fc.Set(42)
-	if got := fc.Now(); got != 42 {
-		t.Fatalf("after Set(42): Now() = %d, want 42", got)
-	}
+	require.Equal(t, int64(42), fc.Now(), "after Set(42)")
 
 	// 并发 Advance 必须无竞态且不丢失任何更新。
 	const goroutines, advances = 8, 5_000
@@ -102,21 +95,17 @@ func TestFakeClock(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if got, want := fc.Now(), int64(42+goroutines*advances); got != want {
-		t.Fatalf("after concurrent Advance: Now() = %d, want %d", got, want)
-	}
+	require.Equal(t, int64(42+goroutines*advances), fc.Now(), "after concurrent Advance")
 }
 
 func TestZipfStream(t *testing.T) {
 	const population = uint64(10_000)
 
-	// 相同种子必须产生完全相同的序列：可复现性是 T6 H1 命中率门禁
-	// 有意义的前提。
+	// 相同种子必须产生完全相同的序列：可复现性是命中率门禁的前提。
 	a, b := newZipfStream(42, 1.0, population), newZipfStream(42, 1.0, population)
 	for i := range 1_000 {
-		if x, y := a.Next(), b.Next(); x != y {
-			t.Fatalf("sample %d diverged between same-seed streams: %d != %d", i, x, y)
-		}
+		x, y := a.Next(), b.Next()
+		require.Equal(t, x, y, "sample %d diverged between same-seed streams", i)
 	}
 
 	// s=1.0 时的偏斜度：最热的 1% 键（population/100）必须占到采样的
@@ -126,16 +115,13 @@ func TestZipfStream(t *testing.T) {
 	hot := 0
 	for range samples {
 		k := z.Next()
-		if k < 1 || k > population {
-			t.Fatalf("Next() = %d, out of range [1, %d]", k, population)
-		}
+		require.True(t, k >= 1 && k <= population, "Next() = %d, out of range [1, %d]", k, population)
 		if k <= population/100 {
 			hot++
 		}
 	}
-	if share := float64(hot) / samples; share < 0.30 {
-		t.Fatalf("top-1%% key share = %.4f, want >= 0.30", share)
-	}
+	share := float64(hot) / samples
+	require.GreaterOrEqual(t, share, 0.30, "top-1%% key share = %.4f, want >= 0.30", share)
 }
 
 func TestAssertNoAllocs(t *testing.T) {
@@ -151,8 +137,7 @@ func TestAssertNoAllocs(t *testing.T) {
 	// 断言都形同虚设。`_ = new(int)` 会被优化掉（实测 0 allocs/run）；
 	// 经由被捕获的指针进行存储则强制产生 1 alloc/run。
 	var escaped *int
-	if avg := testing.AllocsPerRun(100, func() { escaped = new(int) }); avg == 0 {
-		t.Fatal("AllocsPerRun reported 0 allocs for a known allocating func; detector is blind")
-	}
+	avg := testing.AllocsPerRun(100, func() { escaped = new(int) })
+	require.NotZero(t, avg, "AllocsPerRun reported 0 allocs for a known allocating func; detector is blind")
 	_ = escaped
 }
