@@ -25,10 +25,10 @@ type Cache[K comparable, V any] struct {
 	now       func() int64   // 生产 = time.Now().UnixNano；测试直接赋值假时钟
 	hashFn    func(K) uint64 // New 内按 K 类型一次性选定，保 Get 零堆分配
 	closed    atomic.Bool
-	sketch   *sketch                // 全局频率 sketch（所有 shard 共享，W-TinyLFU 准入决策数据源）
-	janitor  *janitor               // 周期抽样清理 goroutine（Close 停止）
-	stats    statsCounters          // 原子计数器组（Stats() 快照数据源，默认开启）
-	notifier *removalNotifier[K, V] // OnRemoved 异步通知器（nil = 通知禁用；Close 排空）
+	sketch    *sketch                // 全局频率 sketch（所有 shard 共享，W-TinyLFU 准入决策数据源）
+	janitor   *janitor               // 周期抽样清理 goroutine（Close 停止）
+	stats     statsCounters          // 原子计数器组（Stats() 快照数据源，默认开启）
+	notifier  *removalNotifier[K, V] // OnRemoved 异步通知器（nil = 通知禁用；Close 排空）
 
 	// notifyMu 是通知入队与队列关闭之间的屏障锁（仅 notifier 装配后使用）：
 	// notifyRemoval 在读锁内入队；Close 在 drainStop 之前以写锁空临界区

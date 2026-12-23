@@ -241,7 +241,7 @@ func TestPassAbortsOn25msHardClamp(t *testing.T) {
 }
 
 // 50% 过期密度负载 → StaleRatio 收敛 0.5±0.05
-//（进入容差带且连续 5 周期保持）；对照臂全部长 TTL 零过期 →
+// （进入容差带且连续 5 周期保持）；对照臂全部长 TTL 零过期 →
 // 同等 pass 数后 StaleRatio < 0.05。
 func TestStaleEMAConvergesToDensity(t *testing.T) {
 	// —— 臂 A：50% 密度稳态负载 ——
@@ -370,7 +370,7 @@ func TestEffortAndStatsShareSingleEMASource(t *testing.T) {
 }
 
 // 空缓存 StaleRatio==0 且 AvgTTL==0；Stats 在接线后保持零分配
-//（空缓存与 EMA 满载两态均零分配）。
+// （空缓存与 EMA 满载两态均零分配）。
 func TestStatsEMAFieldsZeroAllocsAndEmptyCacheZero(t *testing.T) {
 	// 空缓存双零（任意分片数：全零 EMA 的算术平均仍为零）。
 	c := New[string, string](Options[string, string]{Shards: 4})
