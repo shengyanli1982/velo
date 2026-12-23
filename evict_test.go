@@ -8,7 +8,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/cespare/xxhash/v2"
+	"github.com/shengyanli1982/xxh2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -629,8 +629,8 @@ func TestEvictBudgetVictimFrequencySemantics(t *testing.T) {
 // 已释放 idx → ok=false 不 panic、nilIdx/越界 → ok=false 不 panic）。
 func TestEvictShardGlueInsertTouchRemove(t *testing.T) {
 	s := newShard[string, string](&Cache[string, string]{}, 0, 1<<10)
-	h1 := xxhash.Sum64String("k1")
-	h2 := xxhash.Sum64String("k2")
+	h1 := xxh2.Sum64String("k1")
+	h2 := xxh2.Sum64String("k2")
 
 	// 生产路径：set 自身接线 insertEntry（entry.idx 随之写入），直接从 items 读取下标。
 	s.set("k1", "v1", h1, 0, 5, fixedNow(0))
@@ -683,7 +683,7 @@ func TestTouchNodeNilIdxAndOutOfRangeAreSafe(t *testing.T) {
 	s.touchNode(uint32(len(s.lists.slab)) + 100)
 
 	// 守卫不得影响正常下标：插入并 touch 仍重插 window 头。
-	h1 := xxhash.Sum64String("k1")
+	h1 := xxh2.Sum64String("k1")
 	s.set("k1", "v1", h1, 0, 5, fixedNow(0))
 	idx1 := s.items[h1].idx
 	s.touchNode(idx1)
@@ -733,7 +733,7 @@ func TestRemoveAtZeroHashUnlinkedNode(t *testing.T) {
 // 条目 + 释放错误节点。生产不可达（set 覆写复用保证 1:1），纯防御深度对齐。
 func TestRemoveAtEntryIdxMismatchIsRejected(t *testing.T) {
 	s := newShard[string, string](&Cache[string, string]{}, 0, 1<<10)
-	h := xxhash.Sum64String("k")
+	h := xxh2.Sum64String("k")
 	// 病态态：节点 A/B 同 keyHash 双活，items[h].idx 指向 B——removeAt(A)
 	// 反查命中 items[h]，但 e.idx(B) 与传入 A 错位。
 	idxA := s.insertEntry(h)
@@ -805,7 +805,7 @@ func TestEvictShardMaintainEmitRemoveAtIntegration(t *testing.T) {
 	costs := []int64{2, 3, 4}
 	hashes := make([]uint64, len(keys))
 	for i, k := range keys {
-		h := xxhash.Sum64String(k)
+		h := xxh2.Sum64String(k)
 		hashes[i] = h
 		// 需要精确控制初始状态 → 直接以 insertEntry + items 直写构造，
 		// 把 maintain 留给下方手工驱动。
@@ -844,7 +844,7 @@ func TestEvictShardMaintainEmitRemoveAtIntegration(t *testing.T) {
 // ⑨ ttlIdx 陈旧容忍：removeAt 不维护 ttlIdx（惰性压实归 janitor）。
 func TestEvictTTLIdxStaleTolerance(t *testing.T) {
 	s := newShard[string, string](&Cache[string, string]{}, 0, 1<<10)
-	h := xxhash.Sum64String("k")
+	h := xxh2.Sum64String("k")
 	// expireAt>0 时 set 自动追加 ttlIdx。
 	s.set("k", "v", h, 123, 4, fixedNow(0))
 	idx := s.items[h].idx

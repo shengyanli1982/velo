@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cespare/xxhash/v2"
+	"github.com/shengyanli1982/xxh2"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -118,32 +118,32 @@ func pickHashFn[K comparable]() func(K) uint64 {
 	case string:
 		return func(k K) uint64 {
 			s, _ := any(k).(string)
-			return xxhash.Sum64String(s)
+			return xxh2.Sum64String(s)
 		}
 	case int:
 		return func(k K) uint64 {
 			v, _ := any(k).(int)
 			var b [8]byte
 			binary.LittleEndian.PutUint64(b[:], uint64(v))
-			return xxhash.Sum64(b[:])
+			return xxh2.Sum64(b[:])
 		}
 	case int64:
 		return func(k K) uint64 {
 			v, _ := any(k).(int64)
 			var b [8]byte
 			binary.LittleEndian.PutUint64(b[:], uint64(v))
-			return xxhash.Sum64(b[:])
+			return xxh2.Sum64(b[:])
 		}
 	case uint64:
 		return func(k K) uint64 {
 			v, _ := any(k).(uint64)
 			var b [8]byte
 			binary.LittleEndian.PutUint64(b[:], v)
-			return xxhash.Sum64(b[:])
+			return xxh2.Sum64(b[:])
 		}
 	default:
 		return func(k K) uint64 {
-			return xxhash.Sum64String(keyString(k))
+			return xxh2.Sum64String(keyString(k))
 		}
 	}
 }

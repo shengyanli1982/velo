@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cespare/xxhash/v2"
+	"github.com/shengyanli1982/xxh2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -56,7 +56,7 @@ func TestNewShardInitializesEvictLists(t *testing.T) {
 
 func TestShardSetGetDelRoundTrip(t *testing.T) {
 	_, s := newTestShard[string, string](0, 0)
-	h := xxhash.Sum64String("k")
+	h := xxh2.Sum64String("k")
 
 	delta := s.set("k", "v", h, 0, 3, fixedNow(0))
 	require.Equal(t, int64(3), delta, "insert delta")
@@ -82,7 +82,7 @@ func TestShardSetOverwriteReturnsCostDelta(t *testing.T) {
 	c := &Cache[string, int]{}
 	c.sketch = newSketch(16)
 	s := newShard(c, 0, 0)
-	h := xxhash.Sum64String("k")
+	h := xxh2.Sum64String("k")
 
 	s.set("k", 1, h, 0, 5, fixedNow(0))
 	idx1 := s.items[h].idx
@@ -127,7 +127,7 @@ func TestShardCollisionSemantics(t *testing.T) {
 
 func TestShardGetMissingHashMisses(t *testing.T) {
 	_, s := newTestShard[string, string](0, 0)
-	_, ok := s.get("ghost", xxhash.Sum64String("ghost"), fixedNow(0))
+	_, ok := s.get("ghost", xxh2.Sum64String("ghost"), fixedNow(0))
 	require.False(t, ok, "get on empty shard must miss")
 }
 
@@ -136,7 +136,7 @@ func TestShardGetMissingHashMisses(t *testing.T) {
 // 追加 ttlIdx。
 func TestShardSetWiresWindowInsertAndOverwriteReuse(t *testing.T) {
 	_, s := newTestShard[string, string](0, 1<<10) // winCap=10，容纳多次写入
-	h := xxhash.Sum64String("k")
+	h := xxh2.Sum64String("k")
 
 	s.set("k", "v1", h, 0, 1, fixedNow(0))
 	e := s.items[h]
@@ -149,7 +149,7 @@ func TestShardSetWiresWindowInsertAndOverwriteReuse(t *testing.T) {
 
 	// 另插一个 key 抢占 window 头，再覆写原 key：节点必须复用且回到头部。
 	idx1 := e.idx
-	h2 := xxhash.Sum64String("other")
+	h2 := xxh2.Sum64String("other")
 	s.set("other", "o", h2, 0, 1, fixedNow(0))
 	require.NotEqual(t, idx1, s.lists.winHead, "sanity: the second key must take over the window head")
 	s.set("k", "v2", h, 5, 1, fixedNow(0)) // 覆写并带上 TTL
@@ -163,7 +163,7 @@ func TestShardSetWiresWindowInsertAndOverwriteReuse(t *testing.T) {
 // 本测试以 62 次命中推进到缓冲 63、第 63 次命中触发第 64 条冲刷。
 func TestShardGetWiresFrequencyRecording(t *testing.T) {
 	c, s := newTestShard[string, string](0, 1<<10)
-	h := xxhash.Sum64String("hot")
+	h := xxh2.Sum64String("hot")
 	s.set("hot", "v", h, 0, 1, fixedNow(0)) // 新 key 插入喂频：record #1
 	require.Equal(t, uint8(1), s.bpw.n, "insert feed occupies record #1")
 	idx := s.items[h].idx
@@ -195,7 +195,7 @@ func TestShardGetWiresFrequencyRecording(t *testing.T) {
 //   - 攒满 64 批量重放：doorkeeper 置位 + CMS 计数至饱和。
 func TestShardSetWiresFrequencyRecording(t *testing.T) {
 	c, s := newTestShard[string, string](0, 1<<14) // winCap=163：Set/del 交替不触发准入
-	h := xxhash.Sum64String("hot")
+	h := xxh2.Sum64String("hot")
 
 	// 前 62 轮「新 key 插入 + del」：每次 Set 都是新 key（del 已移除条目）
 	// → record #i 进缓冲；del 路径不喂频。
@@ -231,7 +231,7 @@ func TestShardSetWiresFrequencyRecording(t *testing.T) {
 // 陈旧下标保留待 janitor 压实。
 func TestShardGetLazyExpiry(t *testing.T) {
 	c, s := newTestShard[string, string](0, 1<<10)
-	h := xxhash.Sum64String("k")
+	h := xxh2.Sum64String("k")
 	s.set("k", "v", h, 100, 3, fixedNow(0)) // expireAt=100（绝对 UnixNano 语义）
 	c.totalCost.Store(3)                    // 模拟调用方（Cache.SetWithTTL）已同步的增量
 	idx := s.items[h].idx
@@ -265,15 +265,15 @@ func TestShardGetLazyExpiry(t *testing.T) {
 // 填充期 probation 会按 probCap 提前回压淘汰、候选也不会被拒绝——以此钉住 sketch 接线。
 func TestShardSetMaintainEmitsAndSyncsOwnerTotalCost(t *testing.T) {
 	c, s := newTestShard[string, string](0, 100) // winCap=1, probCap=20, protCap=80（main 满=100）
-	ha := xxhash.Sum64String("ka")
-	hb := xxhash.Sum64String("kb")
-	hc := xxhash.Sum64String("kc")
+	ha := xxh2.Sum64String("ka")
+	hb := xxh2.Sum64String("kb")
+	hc := xxh2.Sum64String("kc")
 
 	// 模拟调用方逐次同步 delta（Cache.SetWithTTL 的职责）。
 	// 填充 99 键：main=98（fill-0..fill-97）、window=[fill-98]。
 	for i := range 99 {
 		k := fmt.Sprintf("fill-%d", i)
-		c.totalCost.Add(s.set(k, "v", xxhash.Sum64String(k), 0, 1, fixedNow(0)))
+		c.totalCost.Add(s.set(k, "v", xxh2.Sum64String(k), 0, 1, fixedNow(0)))
 	}
 	c.totalCost.Add(s.set("ka", "1", ha, 0, 1, fixedNow(0))) // 候选 fill-98：main 未满（98<100）→ 直接准入；window=[ka]
 	c.totalCost.Add(s.set("kb", "2", hb, 0, 1, fixedNow(0))) // 候选 ka：main 未满（99<100）→ 直接准入；main=100 满；window=[kb]
@@ -301,7 +301,7 @@ func TestShardSetMaintainEmitsAndSyncsOwnerTotalCost(t *testing.T) {
 // 入 free-list）；再次 Set 经 alloc 的 LIFO free-list 复用同一槽位。
 func TestShardDelReleasesNode(t *testing.T) {
 	_, s := newTestShard[string, string](0, 1<<10)
-	h := xxhash.Sum64String("k")
+	h := xxh2.Sum64String("k")
 	s.set("k", "v", h, 0, 2, fixedNow(0))
 	idx := s.items[h].idx
 
@@ -342,7 +342,7 @@ func TestBudgetEnforcedOnSetSingleShard(t *testing.T) {
 	c, s := newBudgetShard[string, string](10)
 	for i := range 25 {
 		k := fmt.Sprintf("k%02d", i)
-		c.totalCost.Add(s.set(k, "v", xxhash.Sum64String(k), 0, 1, fixedNow(0)))
+		c.totalCost.Add(s.set(k, "v", xxh2.Sum64String(k), 0, 1, fixedNow(0)))
 	}
 	require.LessOrEqual(t, len(s.items), 10, "len(items) must respect MaxCost")
 	require.LessOrEqual(t, s.costSum, int64(10), "costSum must respect MaxCost")
@@ -352,7 +352,7 @@ func TestBudgetEnforcedOnSetSingleShard(t *testing.T) {
 	require.Equal(t, s.costSum, int64(len(s.items)), "cost=1 per entry: len(items) == costSum")
 	for i := range 25 {
 		k := fmt.Sprintf("k%02d", i)
-		_, ok := s.items[xxhash.Sum64String(k)]
+		_, ok := s.items[xxh2.Sum64String(k)]
 		survives := i == 0 || i >= 16
 		if survives {
 			require.True(t, ok,
@@ -373,11 +373,11 @@ func TestBudgetVictimOrder(t *testing.T) {
 	// 写 15 键（winCap=10）：k00..k04 溢出进 probation（prob 头→尾 = k04..k00）。
 	for i := range 15 {
 		k := fmt.Sprintf("k%02d", i)
-		c.totalCost.Add(s.set(k, "v", xxhash.Sum64String(k), 0, 1, fixedNow(0)))
+		c.totalCost.Add(s.set(k, "v", xxh2.Sum64String(k), 0, 1, fixedNow(0)))
 	}
 	// get 晋升 k00/k01 进 protected（prot 头→尾 = k01,k00）；probation 余 k04..k02。
 	for _, k := range []string{"k00", "k01"} {
-		_, ok := s.get(k, xxhash.Sum64String(k), fixedNow(0))
+		_, ok := s.get(k, xxh2.Sum64String(k), fixedNow(0))
 		require.True(t, ok, "setup: get(%s) must hit", k)
 	}
 	require.Equal(t, int64(15), s.costSum, "setup")
@@ -400,7 +400,7 @@ func TestBudgetVictimOrder(t *testing.T) {
 		s.enforceBudget(st.budget, nil) // LRU 回退 seam：位置序冻结语义
 		var got string
 		for k := range alive {
-			if _, ok := s.items[xxhash.Sum64String(k)]; !ok {
+			if _, ok := s.items[xxh2.Sum64String(k)]; !ok {
 				require.Empty(t, got,
 					"budget %d evicted more than one entry (%s and %s), want exactly one per step",
 					st.budget, got, k)
@@ -416,7 +416,7 @@ func TestBudgetVictimOrder(t *testing.T) {
 	require.Len(t, s.items, 9, "final items")
 	for i := 6; i < 15; i++ { // window 余 k06..k14
 		k := fmt.Sprintf("k%02d", i)
-		require.Contains(t, s.items, xxhash.Sum64String(k), "window key %s must survive", k)
+		require.Contains(t, s.items, xxh2.Sum64String(k), "window key %s must survive", k)
 	}
 }
 
@@ -431,7 +431,7 @@ func TestBudgetLRUSeamPositionalVsFrequency(t *testing.T) {
 	load := func(c *Cache[string, string], s *shard[string, string]) {
 		for i := range 15 {
 			k := fmt.Sprintf("k%02d", i)
-			c.totalCost.Add(s.set(k, "v", xxhash.Sum64String(k), 0, 1, fixedNow(0)))
+			c.totalCost.Add(s.set(k, "v", xxh2.Sum64String(k), 0, 1, fixedNow(0)))
 		}
 		require.Equal(t, int64(15), s.costSum, "setup")
 	}
@@ -440,9 +440,9 @@ func TestBudgetLRUSeamPositionalVsFrequency(t *testing.T) {
 	c1, s1 := newBudgetShard[string, string](0)
 	load(c1, s1)
 	s1.enforceBudget(14, nil)
-	require.NotContains(t, s1.items, xxhash.Sum64String("k00"),
+	require.NotContains(t, s1.items, xxh2.Sum64String("k00"),
 		"nil seam (LRU fallback) must evict the positional probTail k00")
-	require.Contains(t, s1.items, xxhash.Sum64String("k05"),
+	require.Contains(t, s1.items, xxh2.Sum64String("k05"),
 		"nil seam must not touch the window tail k05 (positional order frozen)")
 
 	// estimate seam（生产同源，全冷平局）→ 拒绝 window 尾 candidate k05，
@@ -450,9 +450,9 @@ func TestBudgetLRUSeamPositionalVsFrequency(t *testing.T) {
 	c2, s2 := newBudgetShard[string, string](0)
 	load(c2, s2)
 	s2.enforceBudget(14, s2.sk.estimate)
-	require.NotContains(t, s2.items, xxhash.Sum64String("k05"),
+	require.NotContains(t, s2.items, xxh2.Sum64String("k05"),
 		"estimate seam on an all-cold tie must reject the window-tail candidate k05")
-	require.Contains(t, s2.items, xxhash.Sum64String("k00"),
+	require.Contains(t, s2.items, xxh2.Sum64String("k00"),
 		"estimate seam tie must spare the probation-tail victim k00")
 
 	for _, s := range []*shard[string, string]{s1, s2} {
@@ -480,7 +480,7 @@ func TestBudgetZeroDisablesEnforcement(t *testing.T) {
 	c, s := newBudgetShard[string, string](0)
 	for i := range 25 {
 		k := fmt.Sprintf("k%02d", i)
-		c.totalCost.Add(s.set(k, "v", xxhash.Sum64String(k), 0, 1, fixedNow(0)))
+		c.totalCost.Add(s.set(k, "v", xxh2.Sum64String(k), 0, 1, fixedNow(0)))
 	}
 	require.Len(t, s.items, 25, "budget=0 must not enforce")
 	require.Equal(t, int64(25), s.costSum, "budget=0 must not enforce")
@@ -498,10 +498,10 @@ func TestBudgetLargeCostConverges(t *testing.T) {
 		// 单条 cost=6（预算 60%）：稳态恒为 1 条（6+6=12>10 → 逐旧）。
 		for i := range 50 {
 			k := fmt.Sprintf("big%02d", i)
-			c.totalCost.Add(s.set(k, "v", xxhash.Sum64String(k), 0, 6, fixedNow(0)))
+			c.totalCost.Add(s.set(k, "v", xxh2.Sum64String(k), 0, 6, fixedNow(0)))
 		}
 		// 单条 cost=15（超预算）：逐掉旧条目后自身仍超预算 → 逐自身 → 全空。
-		c.totalCost.Add(s.set("huge", "v", xxhash.Sum64String("huge"), 0, 15, fixedNow(0)))
+		c.totalCost.Add(s.set("huge", "v", xxh2.Sum64String("huge"), 0, 15, fixedNow(0)))
 	}()
 	select {
 	case <-done:
@@ -553,13 +553,13 @@ func TestBudgetShardsEnforceIndependently(t *testing.T) {
 	for i := 1; i < 4; i++ {
 		for j := range 5 {
 			k := fmt.Sprintf("s%d-k%d", i, j)
-			c.totalCost.Add(shards[i].set(k, "v", xxhash.Sum64String(k), 0, 1, fixedNow(0)))
+			c.totalCost.Add(shards[i].set(k, "v", xxh2.Sum64String(k), 0, 1, fixedNow(0)))
 		}
 	}
 	// shard 0 灌 20 键：自身预算 10 执法。
 	for i := range 20 {
 		k := fmt.Sprintf("s0-k%02d", i)
-		c.totalCost.Add(shards[0].set(k, "v", xxhash.Sum64String(k), 0, 1, fixedNow(0)))
+		c.totalCost.Add(shards[0].set(k, "v", xxh2.Sum64String(k), 0, 1, fixedNow(0)))
 	}
 	require.LessOrEqual(t, len(shards[0].items), 10, "shard 0 items must respect its own budget")
 	require.LessOrEqual(t, shards[0].costSum, int64(10), "shard 0 costSum must respect its own budget")
@@ -581,7 +581,7 @@ func TestBudgetShardsEnforceIndependently(t *testing.T) {
 // 逐出最冷条目（window 尾）后两层记账仍相等。
 func TestBudgetOverwriteDeltaNoDrift(t *testing.T) {
 	c, s := newBudgetShard[string, string](10)
-	h := xxhash.Sum64String("k")
+	h := xxh2.Sum64String("k")
 	c.totalCost.Add(s.set("k", "v1", h, 0, 2, fixedNow(0)))
 	c.totalCost.Add(s.set("k", "v2", h, 0, 5, fixedNow(0))) // delta +3
 	c.totalCost.Add(s.set("k", "v3", h, 0, 1, fixedNow(0))) // delta -4
@@ -591,7 +591,7 @@ func TestBudgetOverwriteDeltaNoDrift(t *testing.T) {
 
 	// 覆写触发执法：k(cost1)+a(cost4)+b(cost4)=9；覆写 a 为 cost6 → delta+2 →
 	// 11 > 10 → 逐 window 尾（最冷的 k）→ costSum=10，两层记账一致。
-	ha, hb := xxhash.Sum64String("a"), xxhash.Sum64String("b")
+	ha, hb := xxh2.Sum64String("a"), xxh2.Sum64String("b")
 	c.totalCost.Add(s.set("a", "va", ha, 0, 4, fixedNow(0)))
 	c.totalCost.Add(s.set("b", "vb", hb, 0, 4, fixedNow(0)))
 	c.totalCost.Add(s.set("a", "va2", ha, 0, 6, fixedNow(0)))
