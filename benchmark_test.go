@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cespare/xxhash/v2"
+	"github.com/shengyanli1982/xxh2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -245,7 +245,7 @@ func BenchmarkHashReuse(b *testing.B) {
 	}
 	for i := range keys {
 		keys[i] = benchKey(i)
-		h := xxhash.Sum64String(keys[i])
+		h := xxh2.Sum64String(keys[i])
 		tables[h&(numShards-1)][h] = uint64(i) // 双用：低位选分片 + 全值作 map 键
 	}
 	mask := uint64(numShards - 1)
@@ -259,7 +259,7 @@ func BenchmarkHashReuse(b *testing.B) {
 		var sink uint64
 		i := 0
 		for pb.Next() {
-			h := xxhash.Sum64String(keys[i]) // 单次全串哈希
+			h := xxh2.Sum64String(keys[i]) // 单次全串哈希
 			i++
 			if i == numKeys {
 				i = 0
@@ -283,7 +283,7 @@ func BenchmarkMaphashSeparate(b *testing.B) {
 	}
 	for i := range keys {
 		keys[i] = benchKey(i)
-		h := xxhash.Sum64String(keys[i]) // keyHash 身份（sketch/淘汰结构必需，跨进程稳定）
+		h := xxh2.Sum64String(keys[i]) // keyHash 身份（sketch/淘汰结构必需，跨进程稳定）
 		hs := maphash.String(seed, keys[i])
 		tables[hs&(numShards-1)][h] = uint64(i) // 定位走独立 maphash
 	}
@@ -303,7 +303,7 @@ func BenchmarkMaphashSeparate(b *testing.B) {
 			if i == numKeys {
 				i = 0
 			}
-			h := xxhash.Sum64String(k)    // 第 1 次全串哈希：keyHash
+			h := xxh2.Sum64String(k)      // 第 1 次全串哈希：keyHash
 			hs := maphash.String(seed, k) // 第 2 次全串哈希：独立定位
 			if v, ok := tables[hs&mask][h]; ok {
 				sink += v
@@ -327,7 +327,7 @@ func BenchmarkHashReuseThroughput(b *testing.B) {
 	}
 	for i := range keys {
 		keys[i] = benchKey(i)
-		h := xxhash.Sum64String(keys[i])
+		h := xxh2.Sum64String(keys[i])
 		tables[h&(numShards-1)][h] = uint64(i)
 	}
 	mask := uint64(numShards - 1)
@@ -341,10 +341,10 @@ func BenchmarkHashReuseThroughput(b *testing.B) {
 		var sink uint64
 		i := 0
 		for pb.Next() {
-			h0 := xxhash.Sum64String(keys[i])
-			h1 := xxhash.Sum64String(keys[i+1])
-			h2 := xxhash.Sum64String(keys[i+2])
-			h3 := xxhash.Sum64String(keys[i+3])
+			h0 := xxh2.Sum64String(keys[i])
+			h1 := xxh2.Sum64String(keys[i+1])
+			h2 := xxh2.Sum64String(keys[i+2])
+			h3 := xxh2.Sum64String(keys[i+3])
 			i += 4
 			if i >= numKeys-4 {
 				i = 0
@@ -377,7 +377,7 @@ func BenchmarkMaphashSeparateThroughput(b *testing.B) {
 	}
 	for i := range keys {
 		keys[i] = benchKey(i)
-		h := xxhash.Sum64String(keys[i])
+		h := xxh2.Sum64String(keys[i])
 		hs := maphash.String(seed, keys[i])
 		tables[hs&(numShards-1)][h] = uint64(i)
 	}
@@ -397,8 +397,8 @@ func BenchmarkMaphashSeparateThroughput(b *testing.B) {
 			if i >= numKeys-4 {
 				i = 0
 			}
-			h0, h1 := xxhash.Sum64String(k0), xxhash.Sum64String(k1)
-			h2, h3 := xxhash.Sum64String(k2), xxhash.Sum64String(k3)
+			h0, h1 := xxh2.Sum64String(k0), xxh2.Sum64String(k1)
+			h2, h3 := xxh2.Sum64String(k2), xxh2.Sum64String(k3)
 			m0, m1 := maphash.String(seed, k0), maphash.String(seed, k1)
 			m2, m3 := maphash.String(seed, k2), maphash.String(seed, k3)
 			if v, ok := tables[m0&mask][h0]; ok {
@@ -469,7 +469,7 @@ func logBenchEnv(tb testing.TB) {
 func simKeyHash(id uint64) uint64 {
 	var buf [8]byte
 	binary.LittleEndian.PutUint64(buf[:], id)
-	return xxhash.Sum64(buf[:])
+	return xxh2.Sum64(buf[:])
 }
 
 // simRef 定位一个成员所在的分片与 slab 下标。
@@ -1177,7 +1177,7 @@ func buildGCFixture(entries, ttlEntries, shards int) *gcFixture {
 	}
 	for id := range entries {
 		key := benchKey(id)
-		h := xxhash.Sum64String(key)
+		h := xxh2.Sum64String(key)
 		shard := h & mask
 		idx := f.lists[shard].alloc(h)
 		f.lists[shard].pushFront(segWindow, idx)
@@ -2236,7 +2236,7 @@ func ttlWatermarkTotal(c *Cache[string, string]) int {
 func buildShard0ChurnKeys(want, base int) []string {
 	keys := make([]string, 0, want)
 	for i := base; len(keys) < want; i++ {
-		if k := benchKey(i); xxhash.Sum64String(k)&15 == 0 {
+		if k := benchKey(i); xxh2.Sum64String(k)&15 == 0 {
 			keys = append(keys, k)
 		}
 	}

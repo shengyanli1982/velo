@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
+	"github.com/shengyanli1982/xxh2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -373,42 +373,42 @@ func TestKeyStringFourPaths(t *testing.T) {
 }
 
 func TestHashFnSelectionIsFrozenPerKeyType(t *testing.T) {
-	t.Run("K=string uses xxhash.Sum64String", func(t *testing.T) {
+	t.Run("K=string uses xxh2.Sum64String", func(t *testing.T) {
 		c := New[string, int](Options[string, int]{Shards: 2})
 		defer c.Close()
-		require.Equal(t, xxhash.Sum64String("abc"), c.hashFn("abc"),
-			"hashFn must be xxhash.Sum64String")
+		require.Equal(t, xxh2.Sum64String("abc"), c.hashFn("abc"),
+			"hashFn must be xxh2.Sum64String")
 	})
-	t.Run("K=int uses 8-byte little endian xxhash.Sum64", func(t *testing.T) {
+	t.Run("K=int uses 8-byte little endian xxh2.Sum64", func(t *testing.T) {
 		c := New[int, int](Options[int, int]{Shards: 2})
 		defer c.Close()
 		var b [8]byte
 		binary.LittleEndian.PutUint64(b[:], uint64(42))
-		require.Equal(t, xxhash.Sum64(b[:]), c.hashFn(42), "hashFn")
+		require.Equal(t, xxh2.Sum64(b[:]), c.hashFn(42), "hashFn")
 		require.NotEqual(t, c.hashFn(42), c.hashFn(43),
 			"distinct int keys must not share a hash in this test")
 	})
-	t.Run("K=int64 uses 8-byte little endian xxhash.Sum64", func(t *testing.T) {
+	t.Run("K=int64 uses 8-byte little endian xxh2.Sum64", func(t *testing.T) {
 		c := New[int64, int](Options[int64, int]{Shards: 2})
 		defer c.Close()
 		var v int64 = -7 // 变量转换（常量 uint64(int64(-7)) 编译期溢出）
 		var b [8]byte
 		binary.LittleEndian.PutUint64(b[:], uint64(v))
-		require.Equal(t, xxhash.Sum64(b[:]), c.hashFn(-7), "hashFn")
+		require.Equal(t, xxh2.Sum64(b[:]), c.hashFn(-7), "hashFn")
 	})
-	t.Run("K=uint64 uses 8-byte little endian xxhash.Sum64", func(t *testing.T) {
+	t.Run("K=uint64 uses 8-byte little endian xxh2.Sum64", func(t *testing.T) {
 		c := New[uint64, int](Options[uint64, int]{Shards: 2})
 		defer c.Close()
 		var b [8]byte
 		binary.LittleEndian.PutUint64(b[:], 99)
-		require.Equal(t, xxhash.Sum64(b[:]), c.hashFn(99), "hashFn")
+		require.Equal(t, xxh2.Sum64(b[:]), c.hashFn(99), "hashFn")
 	})
 	t.Run("other K falls back to keyString", func(t *testing.T) {
 		type point struct{ A int }
 		c := New[point, int](Options[point, int]{Shards: 2})
 		defer c.Close()
 		k := point{1}
-		require.Equal(t, xxhash.Sum64String(keyString(k)), c.hashFn(k), "hashFn")
+		require.Equal(t, xxh2.Sum64String(keyString(k)), c.hashFn(k), "hashFn")
 		// 经由兜底哈希器，读写往返仍必须正常工作
 		c.Set(k, 5)
 		v, ok := c.Get(k)

@@ -2,7 +2,7 @@
 // 分片存储、W-TinyLFU 淘汰、逐条目 TTL、singleflight 防击穿回源、成本预算
 // （MaxCost）与异步移除通知（OnRemoved）；另提供 Redis 风格补齐 API 族——
 // Clear/GetWithTTL/Expire/Size/WeightedSize/Peek/ContainsKey/Range/DeleteFunc。
-// 依赖仅三个：cespare/xxhash/v2、golang.org/x/sync/singleflight、github.com/go-logr/logr。
+// 依赖仅三个：shengyanli1982/xxh2、golang.org/x/sync/singleflight、github.com/go-logr/logr。
 //
 // 导入路径为 github.com/shengyanli1982/velo：
 //
